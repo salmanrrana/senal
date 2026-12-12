@@ -47,164 +47,81 @@ vec3 acid(float h, vec3 phase) {
   return 0.5 + 0.5 * cos(6.28318 * (h + phase));
 }
 
-vec3 hueShift(vec3 c, float a) {
-  const vec3 k = vec3(0.57735);
-  float ca = cos(a), sa = sin(a);
-  return c * ca + cross(k, c) * sa + k * dot(k, c) * (1.0 - ca);
-}
-
-// One grating's wave value at p, in [-1, 1].
-float grating(vec2 p, vec4 g, vec2 focus, float t) {
-  float kind = g.w;
-  if (kind < 0.5) {
-    vec2 dir = vec2(cos(g.y), sin(g.y));
-    return sin(dot(p, dir) * g.x + g.z + t);
-  } else if (kind < 1.5) {
-    vec2 d = p - (focus * 2.0 - 1.0) * vec2(u_res.x / u_res.y, 1.0);
-    return sin(length(d) * g.x + g.z - t * 1.4);
-  } else {
-    vec2 d = abs(p);
-    float r = max(d.x, d.y);
-    return sin(r * g.x + g.z + t * 0.7);
+// Work in a single mirrored petal. The six waves share its moving origin.
+float grating(vec2 p, vec4 g, float t) {
+  if (g.w < 0.5) {
+    return sin(dot(p, vec2(cos(g.y), sin(g.y))) * g.x + g.z + t);
   }
+  if (g.w < 1.5) return sin(length(p) * g.x + g.z - t * 1.4);
+  return sin(max(abs(p.x), abs(p.y)) * g.x + g.z + t * 0.7);
 }
 
-// The whole interference field at a point — pulled out so we can sample it
-// three times at slightly split coordinates for the RGB fringe.
 float field(vec2 p, float t) {
-  float a = grating(p, u_g[0], u_focus, t);
-  float b = grating(p, u_g[1], u_focus, t * 1.03);
-  float c = grating(p, u_g[2], u_focus, t * 0.85);
-  float d = grating(p, u_g[3], u_focus, t);
-  float e = grating(p, u_g[4], u_focus, t * 0.92);
-  float f = grating(p, u_g[5], u_focus, t * 0.78);
-  float hw  = a * b + c * 0.6;
-  float net = d * f + e * 0.5;
-  float fld = mix(hw, net, 0.45 + 0.25 * sin(t * 0.21));
-  fld += u_strain * 0.4 * sin(fld * 3.0);
-  return fld;
+  float a = grating(p, u_g[0], t);
+  float b = grating(p, u_g[1], t * 1.03);
+  float c = grating(p, u_g[2], t * 0.85);
+  float d = grating(p, u_g[3], t);
+  float e = grating(p, u_g[4], t * 0.92);
+  float f = grating(p, u_g[5], t * 0.78);
+  return mix(a * b + c * 0.6, d * f + e * 0.5, 0.45 + 0.25 * sin(t * 0.21));
+}
+
+// Integrate narrow strokes over the pixel so they fade into the distance.
+float contour(float phase, float width, float aa) {
+  float d = abs(fract(phase + 0.5) - 0.5);
+  return smoothstep(-aa, aa, d + width) - smoothstep(-aa, aa, d - width);
 }
 
 void main() {
-  float aspect = u_res.x / u_res.y;
-  vec2 p = (v_uv * 2.0 - 1.0) * vec2(aspect, 1.0);
   float t = u_time;
+  float trip = u_proximity;
+  vec2 p = (v_uv - u_focus) * 2.0 * u_res / min(u_res.x, u_res.y);
+  p += u_tilt * 0.5;
+  float r = length(p);
+  float depth = log(1.0 + r * 3.5);
+  float flow = depth * (6.0 + 1.5 * trip) - t * 0.65;
 
-  // Trip depth: baseline trip + camera proximity pushes deeper.
-  float trip = 0.55 + u_proximity * 0.45;
+  // Curl the mirror axes at different rates down the tunnel. Whole turns
+  // of the petal wave meet at the seam, even for odd petal counts.
+  float angle = atan(p.y, p.x + 1e-6) + u_warp + u_geoPhase + 0.09 * t;
+  angle += 0.48 * depth + 0.16 * sin(flow * 0.7 + t * 0.28);
+  float petal = cos(angle * u_kaleido);
+  float curl = cos(flow + petal * 2.2);
+  float lobe = petal + 0.42 * curl + 0.18 * cos(petal * 4.0 - flow);
 
-  // Gyroscope shears space; geolocation folds it.
-  p += u_tilt * 0.6;
-  float fold = u_warp + u_geoPhase;
-  p = mix(p, vec2(
-    p.x * cos(fold) - p.y * sin(fold),
-    p.x * sin(fold) + p.y * cos(fold)
-  ), 0.85);
+  // Pull the gratings through the petals. Log spacing makes each new
+  // generation open wider as it travels out from the eye.
+  float spread = smoothstep(0.0, 0.68, depth);
+  vec2 sheet = vec2(depth * 0.76 + 0.16 * sin(t * 0.4), lobe * spread * 0.24);
+  sheet.x += spread * (0.13 + 0.05 * trip) * lobe;
+  sheet.y += 0.08 * sin(sheet.x * 6.0 + t * 0.4);
+  float wave = field(sheet, t);
+  float phase = flow * 0.58 + spread * (lobe * 0.85 + wave * 0.48);
+  float aa = max(fwidth(phase) * 0.5, 0.0001);
+  float band = fract(phase);
+  float steps = mix(floor(band * u_bands) / (u_bands - 1.0), band, smoothstep(0.02, 0.1, aa));
 
-  // ---- BREATHING: the walls inhale and exhale. Two beat frequencies so
-  // it never quite settles, like lungs that forgot their rhythm.
-  float breathe = 1.0 + 0.10 * trip * sin(t * 0.43) + 0.05 * trip * sin(t * 0.97 + 1.7);
-  p *= breathe * (1.0 + u_proximity * 1.2);
+  // Dye the relief with the device's inks. An iridescent second pass
+  // separates neighboring petals even when the inks have similar hues.
+  float h = depth * 0.44 + spread * petal * 0.13 + t * u_hue * 0.12;
+  vec3 dye = acid(h + steps * 0.32, vec3(0.0, 0.67, 0.33) + u_ink0 * 0.07);
+  vec3 ink = mix(u_ink0, u_ink1, smoothstep(0.35 - aa, 0.35 + aa, band));
+  ink = mix(ink, u_ink2, smoothstep(0.72 - aa, 0.72 + aa, band));
+  vec3 col = mix(ink, dye, 0.58);
+  col = clamp((col - 0.5) * 1.6 + 0.5, 0.0, 1.0);
 
-  // ---- LIQUID SPACE: domain warp. Space flows before the gratings even
-  // get drawn — two chained warps, the second feeding on the first.
-  vec2 w1 = vec2(
-    sin(p.y * 1.9 + t * 0.60) + sin(p.y * 3.7 - t * 0.34),
-    sin(p.x * 2.3 - t * 0.52) + sin(p.x * 3.1 + t * 0.41)
-  );
-  p += w1 * 0.14 * trip;
-  vec2 w2 = vec2(
-    sin((p.y + w1.x) * 4.3 + t * 0.83),
-    sin((p.x + w1.y) * 3.9 - t * 0.71)
-  );
-  p += w2 * 0.06 * trip;
-
-  // ---- CHRYSANTHEMUM + TUNNEL: kaleidoscopic fold around the tracked
-  // face, and a slow endless fall toward it — the Blueberry vortex.
-  // log(r) makes the inward rush perspective-correct: an infinite tunnel.
-  vec2 fc = (u_focus * 2.0 - 1.0) * vec2(aspect, 1.0);
-  vec2 rel = p - fc;
-  float r = length(rel);
-  float ang = atan(rel.y, rel.x) + t * 0.05 + r * 0.35 * trip;
-  float seg = 6.28318 / u_kaleido;
-  ang = abs(mod(ang, seg * 2.0) - seg); // mirror fold
-  // Tunnel: radius flows inward forever, serpentine wobble on the way.
-  float rr = r * (1.0 + 0.22 * trip * sin(log(r + 0.05) * 3.0 - t * 0.9));
-  vec2 kp = fc + vec2(cos(ang), sin(ang)) * rr;
-  // Blend the fold in — mandala in a ring around the face; the very center
-  // and the far edges stay pure moiré so the eye always has crisp lines.
-  float kmix = smoothstep(1.6, 0.15, r) * smoothstep(0.04, 0.28, r) * (0.35 + 0.65 * trip);
-  p = mix(p, kp, kmix);
-
-  // ---- RGB FRINGE: sample the field three times, coordinates split along
-  // a slowly rotating axis. Edges refract into spectra.
-  vec2 ca = vec2(cos(t * 0.23), sin(t * 0.23)) * (0.006 + 0.020 * trip);
-  float fR = field(p + ca, t);
-  float fG = field(p, t);
-  float fB = field(p - ca, t);
-
-  float bands = max(u_bands, 2.0);
-  vec3 q3 = clamp(vec3(
-    floor((fR * 0.5 + 0.5) * bands),
-    floor((fG * 0.5 + 0.5) * bands),
-    floor((fB * 0.5 + 0.5) * bands)
-  ) / (bands - 1.0), 0.0, 1.0);
-  float q = q3.g;
-
-  // Ink assignment from the green (center) sample.
-  float band = floor((fG * 0.5 + 0.5) * bands);
-  float sel = mod(band, 3.0);
-  vec3 ink = sel < 0.5 ? u_ink0 : (sel < 1.5 ? u_ink1 : u_ink2);
-
-  // ---- INK CRAWL: the trip stays in this device's desert colorway.
-  // Instead of a generic rainbow, color flows around the ink triangle —
-  // sunset -> teal -> pink -> sunset — driven by time, radius, and band.
-  // Same three inks, but they slither between the contours like snakes.
-  float crawl = t * u_hue + r * 1.4 + band * 0.9 + fG * 0.6;
-  float ph = fract(crawl * 0.159) * 3.0;
-  vec3 inkCycle = ph < 1.0 ? mix(u_ink0, u_ink1, ph)
-                : ph < 2.0 ? mix(u_ink1, u_ink2, ph - 1.0)
-                           : mix(u_ink2, u_ink0, ph - 2.0);
-  // Small hue wobble around each ink — heat-haze iridescence, not rainbow.
-  ink = hueShift(ink, sin(crawl * 0.5) * 0.55 * trip);
-  ink = mix(ink, inkCycle, 0.45 * trip);
-
+  // Deep violet cuts, a ridge of hot foil and a finer echo line.
   vec3 ground = mix(u_groundNight, u_groundDay, u_dayness);
-  // The ground breathes warm — night violet leans ember, never neon.
-  ground = mix(ground, hueShift(ground, sin(t * 0.31) * 0.6), 0.3 * trip);
+  float shade = smoothstep(0.0, 0.55, band) * (1.0 - smoothstep(0.78, 1.0, band));
+  col = mix(u_groundNight, col, 0.18 + shade * 0.82);
+  col = mix(col, ground, contour(phase, 0.086 + u_strain * 0.025, aa));
+  col = mix(col, dye, contour(phase - 0.16, 0.024, aa));
+  col = mix(col, u_groundDay, contour(phase - 0.71, 0.027, aa) * 0.95);
+  col = mix(col, u_groundNight, contour(phase - 0.61, 0.014, aa) * 0.88);
+  col = mix(col, mix(ground, dye, 0.55), smoothstep(0.14, 0.48, aa));
 
-  float coverage = smoothstep(0.08, 0.22, q);
-  vec3 col = mix(ground, ink, coverage * (0.55 + 0.45 * q));
-
-  // The RGB split lands here: per-channel band values tint the result so
-  // every contour wears a spectral halo.
-  col += (q3 - q) * vec3(0.9, 0.0, 0.9) * trip;
-
-  // Shimmer where the two split fields almost agree — hot desert chrome:
-  // the brightest ink white-heated, like sun off a car hood in Marfa.
-  float shimmer = smoothstep(0.80, 0.99, abs(fR * fB));
-  vec3 shimmerInk = mix(inkCycle, vec3(1.0, 0.97, 0.9), 0.45);
-  col = mix(col, shimmerInk, shimmer * 0.75);
-
-  // ---- STROBE-FREE PULSE: brightness swells with the breath (kept gentle
-  // and slow — hypnotic, not seizure-inducing).
-  col *= 0.92 + 0.08 * sin(t * 0.43);
-
-  // ---- ACID PUNCH: drive saturation and contrast hard so the inks stay
-  // electric through all the warping — silkscreen, not watercolor.
-  float lum = dot(col, vec3(0.299, 0.587, 0.114));
-  col = mix(vec3(lum), col, 1.45 + 0.25 * trip);   // oversaturate
-  col = (col - 0.5) * 1.12 + 0.5;                  // contrast
-  col = clamp(col, 0.0, 1.0);
-
-  // Print grain / misregistration.
-  float g1 = hash(gl_FragCoord.xy + fract(t) * 100.0);
-  col += (g1 - 0.5) * u_grain;
-
-  // Vignette toward the tracked focus — attention has gravity.
-  vec2 fv = v_uv - u_focus;
-  col *= 1.0 - dot(fv, fv) * 0.22;
-
+  col *= 1.0 - 0.24 * smoothstep(1.0, 2.5, r);
+  col += (hash(gl_FragCoord.xy) - 0.5) * u_grain;
   outColor = vec4(col, 1.0);
 }`;
 
@@ -348,42 +265,65 @@ void main() {
 }`;
 
 export class Renderer {
-  constructor(canvas, mode = 'trip') {
+  constructor(canvas, mode = "trip") {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
-    if (!gl) throw new Error('webgl2-unavailable');
+    const gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
+    if (!gl) throw new Error("webgl2-unavailable");
     this.gl = gl;
 
-    const frag = mode === 'moire' ? FRAG_MOIRE : FRAG;
+    const frag = mode === "moire" ? FRAG_MOIRE : FRAG;
     const prog = gl.createProgram();
-    for (const [type, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, frag]]) {
+    for (const [type, src] of [
+      [gl.VERTEX_SHADER, VERT],
+      [gl.FRAGMENT_SHADER, frag],
+    ]) {
       const sh = gl.createShader(type);
       gl.shaderSource(sh, src);
       gl.compileShader(sh);
       if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        throw new Error('shader: ' + gl.getShaderInfoLog(sh));
+        throw new Error("shader: " + gl.getShaderInfoLog(sh));
       }
       gl.attachShader(prog, sh);
     }
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error('link: ' + gl.getProgramInfoLog(prog));
+      throw new Error("link: " + gl.getProgramInfoLog(prog));
     }
     gl.useProgram(prog);
     this.prog = prog;
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, 'a_pos');
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 3, -1, -1, 3]),
+      gl.STATIC_DRAW,
+    );
+    const loc = gl.getAttribLocation(prog, "a_pos");
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
     this.u = {};
     for (const name of [
-      'u_res', 'u_time', 'u_focus', 'u_proximity', 'u_dayness', 'u_geoPhase',
-      'u_strain', 'u_tilt', 'u_warp', 'u_bands', 'u_grain', 'u_kaleido', 'u_hue',
-      'u_ink0', 'u_ink1', 'u_ink2', 'u_groundNight', 'u_groundDay', 'u_g',
+      "u_res",
+      "u_time",
+      "u_focus",
+      "u_proximity",
+      "u_dayness",
+      "u_geoPhase",
+      "u_strain",
+      "u_tilt",
+      "u_warp",
+      "u_bands",
+      "u_grain",
+      "u_kaleido",
+      "u_hue",
+      "u_ink0",
+      "u_ink1",
+      "u_ink2",
+      "u_groundNight",
+      "u_groundDay",
+      "u_g",
     ]) {
       this.u[name] = gl.getUniformLocation(prog, name);
     }
